@@ -1,0 +1,9 @@
+#!/bin/sh
+# Remove Rust build output (target/) right after each commit to free disk space.
+# dist/ (release binaries from `make dist`) is kept. Skip once with SKIP_CARGO_CLEAN=1.
+[ -n "$SKIP_CARGO_CLEAN" ] && exit 0
+command -v cargo >/dev/null 2>&1 || exit 0
+cd "$(git rev-parse --show-toplevel)" || exit 0
+[ -d target ] || exit 0
+cargo clean --quiet >/dev/null 2>&1 && echo "post-commit: cargo clean (target/ removed)"
+exit 0

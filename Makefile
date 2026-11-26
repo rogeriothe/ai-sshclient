@@ -3,7 +3,7 @@ MUSL_TARGET := x86_64-unknown-linux-musl
 DIST_DIR := dist
 INSTALL_DIR := $(HOME)/.local/bin
 
-.PHONY: build dist test fmt lint install clean check-musl-toolchain
+.PHONY: build dist test fmt lint install clean check-musl-toolchain hooks
 
 build:
 	cargo build --release
@@ -58,3 +58,8 @@ install: build
 clean:
 	cargo clean
 	rm -rf $(DIST_DIR)
+
+# Versioned git hooks (.githooks/): post-commit runs `cargo clean` to drop target/.
+hooks:
+	git config core.hooksPath .githooks
+	@echo "git hooks enabled from .githooks/"
