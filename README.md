@@ -14,6 +14,7 @@ make build          # cargo build --release (this machine's glibc)
 make dist            # static x86_64-unknown-linux-musl binary in dist/, runs on any x86_64 Linux
 make install          # builds and installs to ~/.local/bin, wires PATH into ~/.bashrc and ~/.zshrc
 make test
+make hooks          # enable .githooks/: post-commit runs `cargo clean` (removes target/)
 ```
 
 `make dist` needs `rustup target add x86_64-unknown-linux-musl` and `musl-tools`
@@ -76,6 +77,30 @@ One JSON object per line, same format as the audit log, secrets redacted the sam
 the directory with `AI_SSHCLIENT_OUTPUT_LOG=/path`, disable it process-wide with
 `AI_SSHCLIENT_OUTPUT_LOG=off`, or disable it for one server (or every server, in `defaults`)
 with `log_output: false` in servers.yaml.
+
+### Live monitor
+
+Watch every command and its output in the browser while it runs:
+
+```sh
+ai-sshclient monitor            # then open http://localhost:9999
+```
+
+Every other ai-sshclient process (CLI `run`, `upload`, `download`, and the MCP server) sends
+events — command start, stdout/stderr chunks as they arrive, exit code and duration — to the
+monitor over TCP `127.0.0.1:9998`. If no monitor is running, events are dropped silently and
+nothing slows down. The page replays the last ~5000 events on open and lets you filter by
+server or command text.
+
+- `--port` / `--ingest-port` change the HTTP / ingest ports. Clients find a non-default ingest
+  port through `AI_SSHCLIENT_MONITOR=PORT` (or `host:port`); `AI_SSHCLIENT_MONITOR=off`
+  stops a process from sending anything.
+- Output is redacted like the logs. Servers with `log_output: false` show only the command and
+  exit code, never output.
+- **No authentication by design.** Both ports listen on 127.0.0.1 only and HTTP requests with a
+  non-loopback `Host` header are refused (blocks DNS rebinding), but any local user on the same
+  machine can open the page or inject fake events. Don't run it on shared hosts. A secret split
+  across two SSH packets could escape per-chunk redaction.
 
 ## MCP server (for AI agents)
 
@@ -161,6 +186,7 @@ make build          # cargo build --release (glibc desta máquina)
 make dist            # binário estático x86_64-unknown-linux-musl em dist/, roda em qualquer Linux x86_64
 make install          # compila e instala em ~/.local/bin, configura o PATH em ~/.bashrc e ~/.zshrc
 make test
+make hooks          # ativa .githooks/: o post-commit roda `cargo clean` (apaga target/)
 ```
 
 `make dist` precisa de `rustup target add x86_64-unknown-linux-musl` e `musl-tools`
@@ -228,6 +254,31 @@ com segredos ocultados da mesma forma. Altere o diretório com
 `AI_SSHCLIENT_OUTPUT_LOG=/caminho`, desative para todo o processo com
 `AI_SSHCLIENT_OUTPUT_LOG=off`, ou desative para um servidor (ou para todos, em `defaults`)
 com `log_output: false` no servers.yaml.
+
+### Monitor ao vivo
+
+Acompanhe no navegador cada comando e sua saída enquanto ele roda:
+
+```sh
+ai-sshclient monitor            # depois abra http://localhost:9999
+```
+
+Todo outro processo do ai-sshclient (CLI `run`, `upload`, `download` e o servidor MCP) envia
+eventos — início do comando, trechos de stdout/stderr conforme chegam, código de saída e
+duração — para o monitor via TCP `127.0.0.1:9998`. Sem monitor rodando, os eventos são
+descartados em silêncio e nada fica mais lento. A página reexibe os últimos ~5000 eventos ao
+abrir e permite filtrar por servidor ou texto do comando.
+
+- `--port` / `--ingest-port` mudam as portas HTTP / de ingestão. Os clientes acham uma porta de
+  ingestão diferente da padrão por `AI_SSHCLIENT_MONITOR=PORTA` (ou `host:porta`);
+  `AI_SSHCLIENT_MONITOR=off` faz o processo não enviar nada.
+- A saída é mascarada como nos logs. Servidores com `log_output: false` mostram só o comando e
+  o código de saída, nunca a saída.
+- **Sem autenticação, de propósito.** As duas portas escutam só em 127.0.0.1 e requisições HTTP
+  com `Host` que não seja loopback são recusadas (bloqueia DNS rebinding), mas qualquer usuário
+  local da mesma máquina pode abrir a página ou injetar eventos falsos. Não use em máquinas
+  compartilhadas. Um segredo dividido entre dois pacotes SSH pode escapar do mascaramento por
+  trecho.
 
 ## Servidor MCP (para agentes de IA)
 

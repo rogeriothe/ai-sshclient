@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::audit;
 use crate::config::{ConfigError, Secrets, ServerConfig, connect_timeout};
+use crate::monitor::publisher::{self as monitor, Utf8Stream};
 use crate::output_log;
 use crate::policy::{PolicyError, check_command, check_upload};
 use capture::Capture;
@@ -212,19 +213,21 @@ async fn authenticate(
     #[cfg(unix)]
     {
         if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
-            && let Ok(identities) = agent.request_identities().await {
-                for identity in identities {
-                    if let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity {
-                        let hash_alg = rsa_hash(handle).await?;
-                        if let Ok(res) = handle
-                            .authenticate_publickey_with(server.user.clone(), key, hash_alg, &mut agent)
-                            .await
-                            && res.success() {
-                                return Ok(());
-                            }
+            && let Ok(identities) = agent.request_identities().await
+        {
+            for identity in identities {
+                if let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity {
+                    let hash_alg = rsa_hash(handle).await?;
+                    if let Ok(res) = handle
+                        .authenticate_publickey_with(server.user.clone(), key, hash_alg, &mut agent)
+                        .await
+                        && res.success()
+                    {
+                        return Ok(());
                     }
                 }
             }
+        }
     }
 
     for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
@@ -243,9 +246,10 @@ async fn authenticate(
                     russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
                 )
                 .await
-                && res.success() {
-                    return Ok(());
-                }
+                && res.success()
+            {
+                return Ok(());
+            }
         }
     }
 
@@ -373,6 +377,13 @@ impl SSHConnection {
             log.insert("script".into(), json!(input));
         }
 
+        let event_id = monitor::new_id();
+        let live = monitor::enabled();
+        if live {
+            let start = redact_log(&self.current_secret_values(), log.clone());
+            monitor::publish("start", &event_id, start);
+        }
+
         let check_text = match &opts.input {
             Some(input) => format!("{command}\n{input}"),
             None => command.to_string(),
@@ -381,12 +392,25 @@ impl SSHConnection {
             let mut entry = redact_log(&self.current_secret_values(), log);
             entry.insert("blocked".into(), json!(true));
             entry.insert("error".into(), json!(e.0));
+            if live {
+                monitor::publish("blocked", &event_id, entry.clone());
+            }
             audit::record(entry);
             return Err(e.into());
         }
 
-        match self.execute(command, opts, started).await {
+        let stream_id = (live && self.server.log_output).then_some(event_id.as_str());
+        match self.execute(command, opts, started, stream_id).await {
             Ok(result) => {
+                if live {
+                    let mut end = Map::new();
+                    end.insert("exit_code".into(), json!(result.exit_code));
+                    end.insert("duration_s".into(), json!(result.duration_s));
+                    end.insert("truncated".into(), json!(result.truncated));
+                    end.insert("stdout_bytes".into(), json!(result.stdout_bytes));
+                    end.insert("stderr_bytes".into(), json!(result.stderr_bytes));
+                    monitor::publish("end", &event_id, end);
+                }
                 let mut entry = redact_log(&self.current_secret_values(), log);
                 entry.insert("exit_code".into(), json!(result.exit_code));
                 entry.insert("duration_s".into(), json!(result.duration_s));
@@ -418,6 +442,12 @@ impl SSHConnection {
                     "duration_s".into(),
                     json!(round3(started.elapsed().as_secs_f64())),
                 );
+                if live {
+                    let mut end = Map::new();
+                    end.insert("error".into(), entry["error"].clone());
+                    end.insert("duration_s".into(), entry["duration_s"].clone());
+                    monitor::publish("end", &event_id, end);
+                }
                 audit::record(entry);
                 Err(e)
             }
@@ -429,6 +459,7 @@ impl SSHConnection {
         command: &str,
         opts: &RunOptions,
         started: Instant,
+        stream_id: Option<&str>,
     ) -> anyhow::Result<CommandResult> {
         self.connect().await?;
         let handle = self
@@ -441,9 +472,10 @@ impl SSHConnection {
             .ok_or_else(|| anyhow!("secrets not resolved"))?;
 
         if opts.sudo
-            && let Some(e) = &secrets.sudo_error {
-                bail!("{e}");
-            }
+            && let Some(e) = &secrets.sudo_error
+        {
+            bail!("{e}");
+        }
         let mut env = opts.env.clone();
         if opts.compact {
             for (k, v) in clean::QUIET_ENV {
@@ -461,9 +493,10 @@ impl SSHConnection {
         channel.exec(true, remote).await?;
 
         if opts.sudo
-            && let Some(pw) = &secrets.sudo_password {
-                channel.data(format!("{pw}\n").as_bytes()).await?;
-            }
+            && let Some(pw) = &secrets.sudo_password
+        {
+            channel.data(format!("{pw}\n").as_bytes()).await?;
+        }
         if let Some(input) = &opts.input {
             channel.data(input.as_bytes()).await?;
         }
@@ -473,6 +506,19 @@ impl SSHConnection {
         let mut out = Capture::new(limit);
         let mut err = Capture::new(limit);
         let mut code: Option<u32> = None;
+        let secret_values = secrets.values();
+        let mut live_out = Utf8Stream::default();
+        let mut live_err = Utf8Stream::default();
+        let emit = |stream: &str, text: String| {
+            if let Some(id) = stream_id
+                && !text.is_empty()
+            {
+                let mut ev = Map::new();
+                ev.insert("stream".into(), json!(stream));
+                ev.insert("data".into(), json!(redact(&text, &secret_values)));
+                monitor::publish("data", id, ev);
+            }
+        };
 
         let deadline = opts
             .timeout
@@ -495,14 +541,25 @@ impl SSHConnection {
                 }
             };
             match msg {
-                russh::ChannelMsg::Data { data } => out.add(&data),
-                russh::ChannelMsg::ExtendedData { data, ext: 1 } => err.add(&data),
+                russh::ChannelMsg::Data { data } => {
+                    out.add(&data);
+                    if stream_id.is_some() {
+                        emit("stdout", live_out.push(&data));
+                    }
+                }
+                russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    err.add(&data);
+                    if stream_id.is_some() {
+                        emit("stderr", live_err.push(&data));
+                    }
+                }
                 russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                 _ => {}
             }
         }
+        emit("stdout", live_out.finish());
+        emit("stderr", live_err.finish());
 
-        let secret_values = secrets.values();
         let (stdout, stderr) = if opts.compact {
             (clean::compact(&out.text()), clean::compact(&err.text()))
         } else {
@@ -523,6 +580,37 @@ impl SSHConnection {
     }
 
     pub async fn upload(&mut self, local: &Path, remote: &str) -> anyhow::Result<()> {
+        let res = self.do_upload(local, remote).await;
+        self.publish_action("upload", local, remote, &res);
+        res
+    }
+
+    pub async fn download(&mut self, remote: &str, local: &Path) -> anyhow::Result<()> {
+        let res = self.do_download(remote, local).await;
+        self.publish_action("download", local, remote, &res);
+        res
+    }
+
+    fn publish_action(&self, action: &str, local: &Path, remote: &str, res: &anyhow::Result<()>) {
+        if !monitor::enabled() {
+            return;
+        }
+        let mut ev = Map::new();
+        ev.insert("server".into(), json!(self.server.name));
+        ev.insert("source".into(), json!(self.source));
+        ev.insert("action".into(), json!(action));
+        ev.insert("local".into(), json!(local.display().to_string()));
+        ev.insert("remote".into(), json!(remote));
+        if let Err(e) = res {
+            ev.insert("error".into(), json!(e.to_string()));
+            if e.downcast_ref::<PolicyError>().is_some() {
+                ev.insert("blocked".into(), json!(true));
+            }
+        }
+        monitor::publish("action", &monitor::new_id(), ev);
+    }
+
+    async fn do_upload(&mut self, local: &Path, remote: &str) -> anyhow::Result<()> {
         let mut log = Map::new();
         log.insert("server".into(), json!(self.server.name));
         log.insert("source".into(), json!(self.source));
@@ -557,12 +645,14 @@ impl SSHConnection {
         file.write_all(&data)
             .await
             .map_err(|e| anyhow!("sftp write {remote}: {e}"))?;
-        file.close().await.map_err(|e| anyhow!("sftp close {remote}: {e}"))?;
+        file.close()
+            .await
+            .map_err(|e| anyhow!("sftp close {remote}: {e}"))?;
         audit::record(log);
         Ok(())
     }
 
-    pub async fn download(&mut self, remote: &str, local: &Path) -> anyhow::Result<()> {
+    async fn do_download(&mut self, remote: &str, local: &Path) -> anyhow::Result<()> {
         self.connect().await?;
         let handle = self
             .handle
@@ -686,9 +776,10 @@ impl SSHManager {
             if evict {
                 let mut pool = self.pool.lock().await;
                 if let Some(pooled) = pool.get(name)
-                    && Arc::ptr_eq(pooled, conn) {
-                        pool.remove(name);
-                    }
+                    && Arc::ptr_eq(pooled, conn)
+                {
+                    pool.remove(name);
+                }
                 conn.lock().await.close();
             }
         } else {

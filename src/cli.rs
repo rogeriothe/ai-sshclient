@@ -1,4 +1,4 @@
-//! Command line interface: ai-sshclient {list,run,upload,download,mcp}.
+//! Command line interface: ai-sshclient {list,run,upload,download,import,mcp,monitor,update}.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -53,6 +53,15 @@ pub enum Action {
     Import(crate::ssh_config::ImportArgs),
     /// run as an MCP server over stdio (for AI agents)
     Mcp,
+    /// live web view of every command and its output (http://localhost:9999)
+    Monitor {
+        /// HTTP port for the browser page (always bound to 127.0.0.1)
+        #[arg(long, default_value_t = crate::monitor::DEFAULT_HTTP_PORT)]
+        port: u16,
+        /// TCP port receiving events from other ai-sshclient processes (127.0.0.1)
+        #[arg(long, default_value_t = crate::monitor::DEFAULT_INGEST_PORT)]
+        ingest_port: u16,
+    },
     /// check for a newer GitHub release and install it
     Update {
         /// only report whether a newer version exists
@@ -241,7 +250,24 @@ fn map_error(e: anyhow::Error) -> i32 {
 }
 
 pub async fn run() -> i32 {
+    let code = run_inner().await;
+    // Deliver queued monitor events before the process exits (no-op when none were sent).
+    crate::monitor::publisher::flush(std::time::Duration::from_millis(500)).await;
+    code
+}
+
+async fn run_inner() -> i32 {
     let cli = Cli::parse();
+
+    if let Action::Monitor { port, ingest_port } = cli.action {
+        return match crate::monitor::server::run(port, ingest_port).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        };
+    }
 
     if matches!(cli.action, Action::Mcp) {
         return match crate::mcp_server::serve(cli.config.as_deref()).await {
@@ -325,6 +351,8 @@ pub async fn run() -> i32 {
             Ok(()) => 0,
             Err(e) => map_error(e),
         },
-        Action::Mcp | Action::Import(_) | Action::Update { .. } => unreachable!("handled above"),
+        Action::Mcp | Action::Import(_) | Action::Update { .. } | Action::Monitor { .. } => {
+            unreachable!("handled above")
+        }
     }
 }

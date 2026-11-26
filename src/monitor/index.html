@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-sshclient monitor</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #ffffff; --ink: #1d2330; --muted: #5b6475; --line: #dfe3ea;
+    --out-bg: #fbfbfc; --err: #a3261b; --ok: #1d7a3e; --ok-bg: #e3f4e8; --bad-bg: #fbe5e2;
+    --warn: #8a5a00; --warn-bg: #fdf1d8; --run: #1f5fbf; --run-bg: #e2ecfb; --accent: #1f5fbf;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line);
+           padding: 10px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .01em; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #b9bfca; display: inline-block; }
+  .dot.on { background: var(--ok); } .dot.off { background: var(--err); }
+  #status { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  .spacer { flex: 1; }
+  select, input[type=search], button { font: inherit; font-size: 13px; color: var(--ink); background: var(--panel);
+           border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  button { cursor: pointer; } button:hover { border-color: var(--muted); }
+  label.chk { font-size: 13px; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+  main { padding: 14px 16px 40px; max-width: 1400px; margin: 0 auto; }
+  #empty { color: var(--muted); text-align: center; padding: 60px 0; }
+  #empty code { background: var(--panel); border: 1px solid var(--line); padding: 2px 6px; border-radius: 4px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
+  .card.hidden { display: none; }
+  .head { display: flex; gap: 8px; align-items: baseline; padding: 8px 12px; cursor: pointer; flex-wrap: wrap; }
+  .server { font-weight: 650; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .cmd { font-family: var(--mono); font-size: 13px; flex: 1 1 300px; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  .badge { font-size: 12px; font-weight: 600; border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
+  .badge.run { color: var(--run); background: var(--run-bg); }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); }
+  .badge.bad { color: var(--err); background: var(--bad-bg); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); }
+  pre.out { margin: 0; padding: 8px 12px; background: var(--out-bg); border-top: 1px solid var(--line);
+            font: 12.5px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+  pre.out:empty { display: none; }
+  .card.collapsed pre.out { display: none; }
+  .stderr { color: var(--err); }
+  .note { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ai-sshclient monitor</h1>
+  <span id="status"><span class="dot" id="dot"></span><span id="statusText">connecting…</span></span>
+  <span class="spacer"></span>
+  <select id="server"><option value="">all servers</option></select>
+  <input type="search" id="q" placeholder="filter command…">
+  <label class="chk"><input type="checkbox" id="follow" checked> follow</label>
+  <button id="collapse">collapse all</button>
+  <button id="clear">clear</button>
+</header>
+<main>
+  <div id="empty">Waiting for commands. Run <code>ai-sshclient run &lt;server&gt; …</code> or use the MCP tools.</div>
+  <div id="list"></div>
+</main>
+<script>
+(() => {
+  const MAX_CARDS = 500, MAX_TEXT = 400000;
+  const list = document.getElementById('list'), empty = document.getElementById('empty');
+  const serverSel = document.getElementById('server'), q = document.getElementById('q');
+  const follow = document.getElementById('follow');
+  const cards = new Map(), servers = new Set();
+  const ANSI = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+  const clean = s => s.replace(ANSI, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const time = ts => { try { return new Date(ts).toLocaleTimeString(); } catch { return ''; } };
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+  function matches(c) {
+    const s = serverSel.value, f = q.value.trim().toLowerCase();
+    return (!s || c.server === s) && (!f || c.command.toLowerCase().includes(f));
+  }
+  function refilter() { for (const c of cards.values()) c.root.classList.toggle('hidden', !matches(c)); }
+
+  function addServer(name) {
+    if (!name || servers.has(name)) return;
+    servers.add(name);
+    const opt = el('option', null, name); opt.value = name; serverSel.appendChild(opt);
+  }
+
+  function card(id, ev) {
+    let c = cards.get(id);
+    if (c) return c;
+    const root = el('div', 'card'), head = el('div', 'head');
+    const server = el('span', 'server', ev.server || '?');
+    const meta = el('span', 'meta');
+    const cmd = el('span', 'cmd', ev.command || '');
+    const badge = el('span', 'badge run', 'running');
+    const out = el('pre', 'out');
+    head.append(server, meta, cmd, badge);
+    root.append(head, out);
+    head.addEventListener('click', () => root.classList.toggle('collapsed'));
+    c = { root, server: ev.server || '', command: ev.command || '', meta, cmd, badge, out, len: 0, last: null };
+    cards.set(id, c);
+    list.appendChild(root);
+    empty.style.display = 'none';
+    while (cards.size > MAX_CARDS) { const [k, old] = cards.entries().next().value; old.root.remove(); cards.delete(k); }
+    root.classList.toggle('hidden', !matches(c));
+    return c;
+  }
+
+  function append(c, text, cls) {
+    if (!text) return;
+    const stick = c.out.scrollHeight - c.out.scrollTop - c.out.clientHeight < 30;
+    if (c.last && c.last.className === cls) c.last.textContent += text;
+    else { c.last = el('span', cls, text); c.out.appendChild(c.last); }
+    c.len += text.length;
+    while (c.len > MAX_TEXT && c.out.firstChild && c.out.firstChild !== c.last) {
+      c.len -= c.out.firstChild.textContent.length; c.out.firstChild.remove();
+    }
+    if (c.len > MAX_TEXT && c.last) { const t = c.last.textContent; c.last.textContent = t.slice(t.length - MAX_TEXT); c.len = MAX_TEXT; }
+    if (stick) c.out.scrollTop = c.out.scrollHeight;
+  }
+
+  function setBadge(c, cls, text) { c.badge.className = 'badge ' + cls; c.badge.textContent = text; }
+
+  function handle(ev) {
+    addServer(ev.server);
+    const c = card(ev.id, ev);
+    switch (ev.type) {
+      case 'start': {
+        c.server = ev.server || ''; c.command = ev.command || '';
+        c.root.querySelector('.server').textContent = c.server;
+        c.cmd.textContent = (ev.sudo ? 'sudo ' : '') + c.command;
+        c.meta.textContent = `${time(ev.ts)} · ${ev.source || ''}${ev.script ? ' · script' : ''}`;
+        if (ev.script) append(c, ev.script.replace(/\n?$/, '\n') + '──────── output ────────\n', 'note');
+        break;
+      }
+      case 'data':
+        append(c, clean(ev.data || ''), ev.stream === 'stderr' ? 'stderr' : '');
+        break;
+      case 'end':
+        if (ev.error) { setBadge(c, 'bad', 'error'); append(c, '\n' + ev.error + '\n', 'stderr'); }
+        else setBadge(c, ev.exit_code === 0 ? 'ok' : 'bad', `exit ${ev.exit_code} · ${ev.duration_s}s`);
+        if (ev.truncated) c.meta.textContent += ' · truncated';
+        break;
+      case 'blocked':
+        c.server = ev.server || ''; c.command = ev.command || '';
+        c.root.querySelector('.server').textContent = c.server;
+        c.cmd.textContent = c.command;
+        c.meta.textContent = `${time(ev.ts)} · ${ev.source || ''}`;
+        setBadge(c, 'warn', 'blocked'); append(c, (ev.error || '') + '\n', 'stderr');
+        break;
+      case 'action':
+        c.server = ev.server || ''; c.command = `${ev.action} ${ev.local || ''} ${ev.action === 'upload' ? '→' : '←'} ${ev.remote || ''}`;
+        c.root.querySelector('.server').textContent = c.server;
+        c.cmd.textContent = c.command;
+        c.meta.textContent = `${time(ev.ts)} · ${ev.source || ''}`;
+        if (ev.error) { setBadge(c, ev.blocked ? 'warn' : 'bad', ev.blocked ? 'blocked' : 'error'); append(c, ev.error + '\n', 'stderr'); }
+        else setBadge(c, 'ok', 'done');
+        break;
+    }
+    if (follow.checked && !c.root.classList.contains('hidden')) c.root.scrollIntoView({ block: 'end' });
+  }
+
+  function connect() {
+    const dot = document.getElementById('dot'), txt = document.getElementById('statusText');
+    const es = new EventSource('/events');
+    es.onopen = () => { dot.className = 'dot on'; txt.textContent = 'live'; };
+    es.onerror = () => { dot.className = 'dot off'; txt.textContent = 'reconnecting…'; };
+    es.onmessage = m => { try { handle(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  }
+
+  serverSel.addEventListener('change', refilter);
+  q.addEventListener('input', refilter);
+  document.getElementById('clear').addEventListener('click', () => { cards.forEach(c => c.root.remove()); cards.clear(); empty.style.display = ''; });
+  document.getElementById('collapse').addEventListener('click', e => {
+    const collapse = e.target.textContent === 'collapse all';
+    cards.forEach(c => c.root.classList.toggle('collapsed', collapse));
+    e.target.textContent = collapse ? 'expand all' : 'collapse all';
+  });
+  connect();
+})();
+</script>
+</body>
+</html>

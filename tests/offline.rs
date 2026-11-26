@@ -530,7 +530,10 @@ fn import_resolves_proxy_jump_to_existing_server() {
 
     ai_sshclient::ssh_config::import_server(args).unwrap();
     let loaded = load_config(Some(&out_yaml)).unwrap();
-    assert_eq!(loaded["internal-srv"].proxy_jump.as_deref(), Some("my-bastion"));
+    assert_eq!(
+        loaded["internal-srv"].proxy_jump.as_deref(),
+        Some("my-bastion")
+    );
 }
 
 #[cfg(unix)]
@@ -541,11 +544,14 @@ fn import_makes_servers_yaml_private_on_every_write() {
     let dir = unique_dir();
     let ssh_config = dir.join("ssh_config");
     let out_yaml = dir.join("servers.yaml");
-    let mode = |path: &std::path::Path| {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    };
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
-    std::fs::write(&ssh_config, "Host a\n  HostName 1.1.1.1\n  User u\nHost b\n  HostName 2.2.2.2\n  User u\n").unwrap();
+    std::fs::write(
+        &ssh_config,
+        "Host a\n  HostName 1.1.1.1\n  User u\nHost b\n  HostName 2.2.2.2\n  User u\n",
+    )
+    .unwrap();
     let import = |server: &str, overwrite: bool| {
         ai_sshclient::ssh_config::import_server(ai_sshclient::ssh_config::ImportArgs {
             server: server.to_string(),
@@ -575,4 +581,134 @@ fn import_makes_servers_yaml_private_on_every_write() {
     let loaded = load_config(Some(&out_yaml)).unwrap();
     assert_eq!(loaded["a"].host, "1.1.1.1");
     assert_eq!(loaded["b"].host, "2.2.2.2");
+}
+
+mod monitor {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ai_sshclient::monitor::publisher;
+    use ai_sshclient::monitor::server::{Hub, serve};
+    use serde_json::{Map, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn start() -> (u16, u16) {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = (
+            http.local_addr().unwrap().port(),
+            ingest.local_addr().unwrap().port(),
+        );
+        tokio::spawn(serve(http, ingest, Arc::new(Hub::new())));
+        ports
+    }
+
+    async fn get(port: u16, path: &str, host: &str) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        s
+    }
+
+    async fn read_until(s: &mut TcpStream, needle: &str) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&out).contains(needle) {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(res.is_ok(), "timed out waiting for {needle:?}; got: {text}");
+        text
+    }
+
+    #[tokio::test]
+    async fn page_and_host_check() {
+        let (http, _) = start().await;
+        let mut s = get(http, "/", &format!("localhost:{http}")).await;
+        let page = read_until(&mut s, "</html>").await;
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        assert!(page.contains("EventSource"));
+
+        let mut s = get(http, "/", "evil.example:9999").await;
+        assert!(read_until(&mut s, "\r\n").await.starts_with("HTTP/1.1 403"));
+
+        let mut s = get(http, "/nope", "127.0.0.1").await;
+        assert!(read_until(&mut s, "\r\n").await.starts_with("HTTP/1.1 404"));
+    }
+
+    #[tokio::test]
+    async fn published_events_reach_sse() {
+        let (http, ingest) = start().await;
+        {
+            let _env = super::env_lock();
+            unsafe {
+                std::env::set_var(publisher::ENV_MONITOR_VAR, ingest.to_string());
+            }
+            let id = publisher::new_id();
+            let mut start = Map::new();
+            start.insert("server".into(), json!("web"));
+            start.insert("command".into(), json!("echo hi"));
+            publisher::publish("start", &id, start);
+            let mut data = Map::new();
+            data.insert("stream".into(), json!("stdout"));
+            data.insert("data".into(), json!("hi\n"));
+            publisher::publish("data", &id, data);
+            let mut end = Map::new();
+            end.insert("exit_code".into(), json!(0));
+            publisher::publish("end", &id, end);
+            unsafe {
+                std::env::remove_var(publisher::ENV_MONITOR_VAR);
+            }
+        }
+        publisher::flush(Duration::from_secs(2)).await;
+
+        let mut s = get(http, "/events", &format!("localhost:{http}")).await;
+        let body = read_until(&mut s, r#""type":"end""#).await;
+        assert!(body.contains("text/event-stream"), "{body}");
+        assert!(body.contains(r#""command":"echo hi""#), "{body}");
+        assert!(body.contains(r#""data":"hi\n""#), "{body}");
+        let boot = body
+            .lines()
+            .find_map(|l| l.strip_prefix("id: ")?.strip_suffix("-3"))
+            .expect("third event id is {boot}-3")
+            .to_string();
+
+        // Resume after event 2 only replays event 3.
+        let mut s = TcpStream::connect(("127.0.0.1", http)).await.unwrap();
+        let req =
+            format!("GET /events HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: {boot}-2\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let body = read_until(&mut s, r#""type":"end""#).await;
+        assert!(!body.contains("echo hi"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn publish_without_monitor_is_instant() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let started = std::time::Instant::now();
+        {
+            let _env = super::env_lock();
+            unsafe {
+                std::env::set_var(publisher::ENV_MONITOR_VAR, port.to_string());
+            }
+            for _ in 0..100 {
+                publisher::publish("data", "x", Map::new());
+            }
+            unsafe {
+                std::env::remove_var(publisher::ENV_MONITOR_VAR);
+            }
+        }
+        publisher::flush(Duration::from_secs(1)).await;
+        assert!(started.elapsed() < Duration::from_millis(900));
+    }
 }
